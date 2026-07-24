@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { toast } from "sonner";
 import { TriangleAlertIcon } from "lucide-react";
 import {
@@ -17,15 +18,21 @@ import {
 } from "@dnd-kit/core";
 import { restrictToWindowEdges } from "@dnd-kit/modifiers";
 
-import { STAGES, type Board, type Epic, type MoveRequest, type Stage } from "@/lib/types";
-import { EpicCard } from "@/components/board/epic-card";
+import { STAGES, type Board, type MoveRequest, type Stage } from "@/lib/types";
+import { FeatureCard } from "@/components/board/feature-card";
 import { BoardColumn } from "@/components/board/board-column";
 import { BoardSkeleton } from "@/components/board/board-skeleton";
+import { EpicHeader } from "@/components/board/epic-header";
 import {
   BOARD_SORT_LABELS,
   STAGE_LABELS,
-  moveEpicBetweenColumns,
-  sortEpics,
+  epicFilterFromSearchParams,
+  epicsFromBoard,
+  featureCountFromBoard,
+  flattenBoard,
+  moveCardBetweenColumns,
+  sortCards,
+  type BoardCard,
   type BoardSort,
 } from "@/components/board/board-utils";
 import { SyncStatusBadge } from "@/components/board/sync-status-badge";
@@ -41,6 +48,13 @@ const sortSelectClassName =
  * within one beat + one poll (anton-live-sync R8). */
 const BOARD_POLL_MS = 30_000;
 
+/**
+ * The feature-first board: one card per unit of work, in the column that unit is actually in, with
+ * the epic demoted to a header menu that carries approval, claim and the epic filter. The wire
+ * contract is unchanged — `flattenBoard` regroups the epic-grouped board the API already serves.
+ *
+ * Reads the epic filter from the URL, so it must be rendered inside a `<Suspense>` boundary.
+ */
 export function EpicBoard({
   slug,
   initialBoard,
@@ -56,14 +70,19 @@ export function EpicBoard({
   const [attempt, setAttempt] = useState(0);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [sort, setSort] = useState<BoardSort>("default");
-  // The standalone task/bug whose detail dialog is open. Epics still deep-link to their own page;
-  // standalone chips (an epic-of-one) reuse the shared TicketDialog inline.
+  // The card whose detail dialog is open. An epic-empty card deep-links to its own epic page
+  // instead; every ticket-backed card reuses the shared TicketDialog inline.
   const [openTicketId, setOpenTicketId] = useState<string | null>(null);
   // Poll guard: a poll result landing mid-drag would clobber the drag interaction; the ref
   // mirrors activeId so the polling closure sees the live value.
   const draggingRef = useRef(false);
   const versionRef = useRef(initialBoard?.version);
   const loadingRef = useRef(false);
+  const searchParams = useSearchParams();
+  const epicFilter = useMemo(
+    () => epicFilterFromSearchParams(new URLSearchParams(searchParams.toString())),
+    [searchParams],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -127,59 +146,79 @@ export function EpicBoard({
     useSensor(KeyboardSensor, { coordinateGetter: defaultKeyboardCoordinateGetter }),
   );
 
-  const activeEpic = useMemo(() => {
-    if (!board || !activeId) return null;
+  // The regroup: epic-grouped board → per-stage feature cards. Pure and memoized, so polling keeps
+  // operating on the raw `board` while the columns below are entirely derived.
+  const baseColumns = useMemo(
+    () => (board ? flattenBoard(board, epicFilter) : null),
+    [board, epicFilter],
+  );
+
+  // Optimistic drag state, keyed on the board version it was derived from. A move can't be
+  // expressed on `board` (a child's stage lives inside its epic), so the override sits alongside it
+  // and is discarded during render the moment the server board moves past its base — the same
+  // props-changed reconcile the claim/approve controls use, so a poll or the move's own
+  // authoritative response always wins over a stale optimistic column set.
+  const [optimistic, setOptimistic] = useState<{
+    base: string;
+    columns: Record<Stage, BoardCard[]>;
+  } | null>(null);
+  const liveOptimistic =
+    optimistic && board && optimistic.base === board.version ? optimistic.columns : null;
+  if (optimistic && !liveOptimistic) setOptimistic(null);
+
+  const cardColumns = liveOptimistic ?? baseColumns;
+
+  // Derived, sorted view over the card columns — each column is reordered for display per the
+  // chosen sort while the drag/poll paths keep working on the unsorted derivation.
+  const sortedColumns = useMemo(() => {
+    if (!cardColumns) return null;
+    return Object.fromEntries(
+      STAGES.map((stage) => [stage, sortCards(cardColumns[stage] ?? [], sort)]),
+    ) as Record<Stage, BoardCard[]>;
+  }, [cardColumns, sort]);
+
+  const activeCard = useMemo(() => {
+    if (!cardColumns || !activeId) return null;
     for (const stage of STAGES) {
-      const found = board.columns[stage]?.find((epic) => epic.id === activeId);
+      const found = cardColumns[stage]?.find((card) => card.id === activeId);
       if (found) return found;
     }
     return null;
-  }, [board, activeId]);
+  }, [cardColumns, activeId]);
 
-  // Derived, sorted view over the raw board columns — drag/drop and polling keep operating on
-  // the source order in `board`, while each column is reordered for display per the chosen sort.
-  const sortedColumns = useMemo(() => {
-    if (!board) return null;
-    return Object.fromEntries(
-      STAGES.map((stage) => [stage, sortEpics(board.columns[stage] ?? [], sort)]),
-    ) as Record<Stage, Epic[]>;
-  }, [board, sort]);
+  const epics = useMemo(() => (board ? epicsFromBoard(board) : []), [board]);
+  const featureCount = useMemo(() => (board ? featureCountFromBoard(board) : 0), [board]);
 
   function handleDragStart(event: DragStartEvent) {
     draggingRef.current = true;
     setActiveId(String(event.active.id));
   }
 
-  function handleEpicDeleted(epicId: string) {
-    setBoard((prev) => {
-      if (!prev) return prev;
-      const columns = { ...prev.columns };
-      for (const stage of STAGES) {
-        columns[stage] = (columns[stage] ?? []).filter((e) => e.id !== epicId);
-      }
-      return { ...prev, columns };
-    });
-  }
-
   async function handleDragEnd(event: DragEndEvent) {
     draggingRef.current = false;
     setActiveId(null);
     const { active, over } = event;
-    if (!board || !over) return;
+    if (!board || !cardColumns || !over) return;
 
-    const epicId = String(active.id);
+    const cardId = String(active.id);
     const toStage = over.id as Stage;
     const fromStage = active.data.current?.stage as Stage | undefined;
+    // R14: a card whose parent epic is mid-run is locked — execute-epic owns its `stage:*` labels
+    // until the run ends, so a drag here would race the runner. The draggable is already disabled;
+    // re-check off the payload so a synthetic/keyboard drop can't slip past it either.
+    if (active.data.current?.dragLocked === true) return;
     if (!fromStage || fromStage === toStage) return;
 
-    const epic = board.columns[fromStage]?.find((e) => e.id === epicId);
-    if (!epic) return;
+    const card = cardColumns[fromStage]?.find((c) => c.id === cardId);
+    if (!card) return;
 
-    const previous = board;
-    setBoard({ ...board, columns: moveEpicBetweenColumns(board.columns, epicId, toStage) });
+    setOptimistic({
+      base: board.version,
+      columns: moveCardBetweenColumns(cardColumns, cardId, toStage),
+    });
 
     try {
-      const res = await fetch(`/api/projects/${slug}/cards/${epicId}/move`, {
+      const res = await fetch(`/api/projects/${slug}/cards/${cardId}/move`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ toStage } satisfies MoveRequest),
@@ -198,10 +237,15 @@ export function EpicBoard({
       if (data?.board && !draggingRef.current) {
         versionRef.current = data.board.version;
         setBoard(data.board);
+        // The adopted board already reflects the move, so the override has nothing left to say.
+        // (A boardless fail-soft `{ ok: true }` deliberately keeps it, so a persisted move isn't
+        // rolled back on screen; a later poll reconciles it.)
+        setOptimistic(null);
       }
-      toast.success(`Moved "${epic.title}" to ${STAGE_LABELS[toStage]}`);
+      toast.success(`Moved "${card.title}" to ${STAGE_LABELS[toStage]}`);
     } catch (err) {
-      setBoard(previous);
+      // Dropping the override reverts to the untouched server board — no snapshot to restore.
+      setOptimistic(null);
       toast.error(err instanceof Error ? err.message : "Failed to move card");
     }
   }
@@ -239,46 +283,55 @@ export function EpicBoard({
         setActiveId(null);
       }}
     >
-      <div className="flex items-center justify-end gap-2 pb-2">
-        <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <span className="text-subtle">Sort</span>
-          <select
-            aria-label="Sort epics"
-            value={sort}
-            onChange={(e) => setSort(e.target.value as BoardSort)}
-            className={sortSelectClassName}
-          >
-            {BOARD_SORTS.map((option) => (
-              <option key={option} value={option}>
-                {BOARD_SORT_LABELS[option]}
-              </option>
-            ))}
-          </select>
-        </label>
-        <SyncStatusBadge sync={board.sync} />
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <EpicHeader
+          slug={slug}
+          epics={epics}
+          featureCount={featureCount}
+          filter={epicFilter}
+          budgetAware={budgetAware}
+        />
+        <div className="flex items-center gap-2 pb-2">
+          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <span className="text-subtle">Sort</span>
+            <select
+              aria-label="Sort cards"
+              value={sort}
+              onChange={(e) => setSort(e.target.value as BoardSort)}
+              className={sortSelectClassName}
+            >
+              {BOARD_SORTS.map((option) => (
+                <option key={option} value={option}>
+                  {BOARD_SORT_LABELS[option]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <SyncStatusBadge sync={board.sync} />
+        </div>
       </div>
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-4">
         {STAGES.map((stage) => (
           <BoardColumn
             key={stage}
             stage={stage}
-            epics={sortedColumns?.[stage] ?? []}
-            standalone={board.standalone?.[stage] ?? []}
+            cards={sortedColumns?.[stage] ?? []}
             slug={slug}
             budgetAware={budgetAware}
-            onEpicDeleted={handleEpicDeleted}
             onOpenTicket={setOpenTicketId}
           />
         ))}
       </div>
-      <DragOverlay>{activeEpic ? <EpicCard slug={slug} epic={activeEpic} overlay /> : null}</DragOverlay>
+      <DragOverlay>
+        {activeCard ? <FeatureCard slug={slug} card={activeCard} overlay /> : null}
+      </DragOverlay>
       <TicketDialog
         slug={slug}
         ticketId={openTicketId}
         open={openTicketId !== null}
         onClose={() => setOpenTicketId(null)}
-        // A saved/deleted standalone ticket may change title, stage, or drop off the board — force a
-        // fresh load so the chips reflect it.
+        // A saved/deleted ticket may change title, stage, or drop off the board — force a fresh
+        // load so the cards reflect it.
         onSaved={() => setAttempt((n) => n + 1)}
         onDeleted={() => setAttempt((n) => n + 1)}
       />

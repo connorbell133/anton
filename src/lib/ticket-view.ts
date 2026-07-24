@@ -68,6 +68,7 @@ export function toTicket(bead: Bead): Ticket {
     id: bead.id,
     title: bead.title,
     status: bead.status,
+    type: bead.issue_type,
     stage: deriveStage(bead),
     agent: labelValue(bead.labels, "agent"),
     risk: labelValue(bead.labels, "risk"),

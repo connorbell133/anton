@@ -305,7 +305,7 @@ export const POST = withProject<{ slug: string; epicId: string }>(async (request
   // would echo the pre-write values (ClaimControl would keep showing the previous owner), which is
   // what the patch supplies. Everything else on the board is unchanged by an approve, and the write
   // flagged the snapshot pendingWrite, so the client's next poll blocks on a fresh read regardless.
-  // `epic` is kept alongside `item` for the existing epic-card client.
+  // `epic` is kept alongside `item` for back-compat with clients that read the older key.
   const written = { approved: true, assignee: swap.bead.assignee ?? null };
   if (epic) {
     const updatedEpic = { ...epic, ...written };
