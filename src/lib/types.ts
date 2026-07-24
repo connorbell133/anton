@@ -35,6 +35,9 @@ export interface Ticket {
   id: string;
   title: string;
   status: string; // raw bead status
+  /** Raw bead issue_type ("task" / "bug" / …). Carried so the board's type language can tint a
+   * feature card the way it tints a standalone chip; absent on view models built before it existed. */
+  type?: string;
   stage: Stage;
   agent?: string; // from an agent:<x> label
   risk?: string; // from risk:<x>

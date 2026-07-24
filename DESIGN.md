@@ -128,8 +128,14 @@ conventions they hold travel embedded in the `bd` and `shape` skills.
 
 - **Projects** — add/list repos (each with a `.beads/`); per-project settings (stack, active
   agents, concurrency, crons).
-- **Epics board** (per project, the primary surface) — four columns (backlog/implementing/in-
-  review/done); an epic card shows Goal + Acceptance + its tickets; **Approve** on the epic.
+- **Feature board** (per project, the primary surface) — four columns (backlog/implementing/in-
+  review/done). The card is a **feature** (a task/bug), placed in the column matching its *own*
+  derived stage, so one epic's work can span three columns at once. Each card carries a coloured
+  rail back to its epic; a parentless task/bug is a rail-less card; an epic with no children yet is
+  a single card standing in for itself. The epic lives in a **header menu** above the columns —
+  progress, ready/blocked, **Approve**, claim/take-over, PR link, and a multi-select that filters
+  the board to a subset of epics. The epic is still the unit of approval and execution: a feature
+  card is a view, never a run target.
 - **Run / xterm** — live terminal for the active session; runs list + history + diagnostics.
 - **Add work** — opens an interactive `/shape` session in the xterm; result lands in backlog.
 
